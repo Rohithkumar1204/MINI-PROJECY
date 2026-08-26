@@ -1,0 +1,292 @@
+import os
+import time
+import argparse
+import joblib
+import numpy as np
+# pyrefly: ignore [missing-import]
+import cv2
+from skimage.feature import hog
+
+BASE_DIR = os.path.dirname(__file__)
+MODEL_PATH = os.path.join(BASE_DIR, "model", "gender_mlp.joblib")
+IMG_SIZE = 64
+
+YUNET_PATH = os.path.join(BASE_DIR, "model", "face_detection_yunet.onnx")
+
+
+def extract_features(img_gray):
+    img_gray = cv2.resize(img_gray, (IMG_SIZE, IMG_SIZE))
+    img_gray = img_gray.astype(np.float32) / 255.0
+    return hog(
+        img_gray,
+        orientations=9,
+        pixels_per_cell=(8, 8),
+        cells_per_block=(2, 2),
+        block_norm="L2-Hys",
+    )
+
+
+def predict_gender(model, labels, face_roi_gray):
+    feat = extract_features(face_roi_gray).reshape(1, -1)
+    probs = model.predict_proba(feat)[0]
+    idx = int(np.argmax(probs))
+    return labels[idx], float(probs[idx])
+
+
+def annotate_frame(frame_bgr, face_detector, model, labels):
+    h, w = frame_bgr.shape[:2]
+    face_detector.setInputSize((w, h))
+    gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+
+    _, faces = face_detector.detect(frame_bgr)
+    faces = faces if faces is not None else []
+
+    results = []
+    for face in faces:
+        x, y, fw, fh = int(face[0]), int(face[1]), int(face[2]), int(face[3])
+        # Clamp to frame bounds
+        x, y = max(x, 0), max(y, 0)
+        fw = min(fw, w - x)
+        fh = min(fh, h - y)
+        if fw <= 0 or fh <= 0:
+            continue
+        roi = gray[y:y + fh, x:x + fw]
+        label, conf = predict_gender(model, labels, roi)
+        color = (255, 105, 65) if label == "male" else (147, 20, 255)  # BGR
+        cv2.rectangle(frame_bgr, (x, y), (x + fw, y + fh), color, 2)
+        text = f"{label.upper()} {conf * 100:.1f}%"
+        cv2.putText(frame_bgr, text, (x, max(y - 10, 15)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
+        results.append({"box": (int(x), int(y), int(fw), int(fh)),
+                         "label": label, "confidence": conf})
+
+    return frame_bgr, results
+
+
+def run_on_image(image_path, model, labels, face_detector):
+    frame = cv2.imread(image_path)
+    if frame is None:
+        raise FileNotFoundError(f"Could not read image: {image_path}")
+
+    t0 = time.time()
+    annotated, results = annotate_frame(frame, face_detector, model, labels)
+    elapsed_ms = (time.time() - t0) * 1000
+
+    out_dir = os.path.join(BASE_DIR, "outputs")
+    os.makedirs(out_dir, exist_ok=True)
+    out_name = "annotated_" + os.path.basename(image_path)
+    out_path = os.path.join(out_dir, out_name)
+    cv2.imwrite(out_path, annotated)
+
+    print(f"Detected {len(results)} face(s) in {image_path}")
+    for i, r in enumerate(results, start=1):
+        print(f" Face {i} -- bounding box {r['box']} -> "
+              f"predicted {r['label'].upper()}, confidence {r['confidence'] * 100:.1f}%")
+    print(f"Total inference time: {elapsed_ms:.1f} ms")
+    print(f"Annotated image saved -> {out_path}")
+
+
+def run_on_webcam(model, labels, face_detector):
+    cap = cv2.VideoCapture(0)
+    if not cap.isOpened():
+        raise RuntimeError("Could not open webcam.")
+
+    print("Starting webcam gender detection. Press 'q' to quit.")
+    while True:
+        ret, frame = cap.read()
+        if not ret:
+            break
+        annotated, _ = annotate_frame(frame, face_detector, model, labels)
+        cv2.imshow("Gender Detection", annotated)
+        if cv2.waitKey(1) & 0xFF == ord("q"):
+            break
+
+    cap.release()
+    cv2.destroyAllWindows()
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Gender detection from image or webcam.")
+    parser.add_argument("--image", type=str, help="Path to an input image.")
+    parser.add_argument("--webcam", action="store_true", help="Run on a live webcam stream.")
+    args = parser.parse_args()
+
+    if not os.path.exists(MODEL_PATH):
+        raise FileNotFoundError(
+            f"Trained model not found at {MODEL_PATH}. Run train_model.py first."
+        )
+
+    if not os.path.exists(YUNET_PATH):
+        raise FileNotFoundError(
+            f"YuNet face detection model not found at {YUNET_PATH}.\n"
+            "Download it from: https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet"
+        )
+
+    bundle = joblib.load(MODEL_PATH)
+    model, labels = bundle["model"], bundle["labels"]
+    face_detector = cv2.FaceDetectorYN_create(YUNET_PATH, "", (320, 320),
+                                              score_threshold=0.6, nms_threshold=0.3)
+
+    if args.webcam:
+        run_on_webcam(model, labels, face_detector)
+    elif args.image:
+        run_on_image(args.image, model, labels, face_detector)
+    else:
+        parser.print_help()
+
+
+if __name__ == "__main__":
+    main()
+"""
+train_model.py
+Trains an MLP gender classifier using HOG features on the LFW dataset.
+Saves model/gender_mlp.joblib for use with abc.py.
+"""
+
+import os
+import joblib
+import numpy as np
+import cv2
+from skimage.feature import hog
+from sklearn.neural_network import MLPClassifier
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import LabelEncoder
+from sklearn.datasets import fetch_lfw_people
+from sklearn.metrics import classification_report
+
+IMG_SIZE = 64
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+MODEL_DIR = os.path.join(BASE_DIR, "model")
+
+# Known gender labels for the most common LFW subjects
+GENDER_MAP = {
+    # Male
+    "George W Bush": "male",
+    "Colin Powell": "male",
+    "Tony Blair": "male",
+    "Donald Rumsfeld": "male",
+    "Gerhard Schroeder": "male",
+    "Ariel Sharon": "male",
+    "Hugo Chavez": "male",
+    "Junichiro Koizumi": "male",
+    "Jean Chretien": "male",
+    "John Ashcroft": "male",
+    "Vicente Fox": "male",
+    "Vladimir Putin": "male",
+    "Hamid Karzai": "male",
+    "Jacques Chirac": "male",
+    "Jose Maria Aznar": "male",
+    "Bill Clinton": "male",
+    "Fidel Castro": "male",
+    "Gray Davis": "male",
+    "Arnold Schwarzenegger": "male",
+    "Tom Ridge": "male",
+    "Silvio Berlusconi": "male",
+    "Paul Bremer": "male",
+    "Ricardo Lagos": "male",
+    "Lleyton Hewitt": "male",
+    "Luiz Inacio Lula da Silva": "male",
+    "Alejandro Toledo": "male",
+    "Abdullah Gul": "male",
+    "Atal Bihari Vajpayee": "male",
+    "Hans Blix": "male",
+    "Kofi Annan": "male",
+    "Pervez Musharraf": "male",
+    "Recep Tayyip Erdogan": "male",
+    "Roh Moo-hyun": "male",
+    "Saddam Hussein": "male",
+    "Jiang Zemin": "male",
+    "Eduardo Duhalde": "male",
+    # Female
+    "Serena Williams": "female",
+    "Jennifer Capriati": "female",
+    "Laura Bush": "female",
+    "Halle Berry": "female",
+    "Naomi Watts": "female",
+    "Condoleezza Rice": "female",
+    "Magdalena Maleeva": "female",
+    "Lindsay Davenport": "female",
+    "Gloria Macapagal Arroyo": "female",
+    "Norah Jones": "female",
+    "Hillary Clinton": "female",
+    "Queen Elizabeth II": "female",
+    "Winona Ryder": "female",
+    "Jennifer Lopez": "female",
+    "Britney Spears": "female",
+    "Angelina Jolie": "female",
+}
+
+
+def main():
+    print("Downloading LFW dataset (this may take a moment on first run)...")
+    lfw = fetch_lfw_people(min_faces_per_person=10, resize=1.0, color=False)
+
+    target_names = lfw.target_names
+    images = lfw.images      # (N, H, W)
+    targets = lfw.target
+
+    features, labels = [], []
+    skipped = 0
+
+    for i, person_idx in enumerate(targets):
+        name = target_names[person_idx]
+        if name not in GENDER_MAP:
+            skipped += 1
+            continue
+
+        gender = GENDER_MAP[name]
+        img = images[i].astype(np.float32)
+        img_resized = cv2.resize(img, (IMG_SIZE, IMG_SIZE))
+
+        feat = hog(
+            img_resized,
+            orientations=9,
+            pixels_per_cell=(8, 8),
+            cells_per_block=(2, 2),
+            block_norm="L2-Hys",
+        )
+        features.append(feat)
+        labels.append(gender)
+
+    print(f"Total images: {len(images)}  |  Skipped: {skipped}  |  Usable: {len(features)}")
+
+    if len(features) == 0:
+        raise RuntimeError("No usable training samples found! Check GENDER_MAP.")
+
+    X = np.array(features)
+    y = np.array(labels)
+
+    le = LabelEncoder()
+    y_enc = le.fit_transform(y)
+    label_classes = list(le.classes_)
+    print(f"Labels: {label_classes}")
+
+    X_train, X_test, y_train, y_test = train_test_split(
+        X, y_enc, test_size=0.2, random_state=42, stratify=y_enc
+    )
+    print(f"Train: {len(X_train)}  |  Test: {len(X_test)}")
+
+    print("\nTraining MLP classifier...")
+    clf = MLPClassifier(
+        hidden_layer_sizes=(512, 256),
+        activation="relu",
+        max_iter=300,
+        random_state=42,
+        early_stopping=True,
+        verbose=True,
+    )
+    clf.fit(X_train, y_train)
+
+    y_pred = clf.predict(X_test)
+    print("\n=== Classification Report ===")
+    print(classification_report(y_test, y_pred, target_names=label_classes))
+
+    os.makedirs(MODEL_DIR, exist_ok=True)
+    model_path = os.path.join(MODEL_DIR, "gender_mlp.joblib")
+    joblib.dump({"model": clf, "labels": label_classes}, model_path)
+    print(f"\nModel saved -> {model_path}")
+    print("Done! Run:  python3 abc.py --webcam")
+
+
+if __name__ == "__main__":
+    main()
